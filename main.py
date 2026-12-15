@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 from collections import Counter
+from enum import Enum
 
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
@@ -12,18 +13,36 @@ DB_PATH = os.environ.get("DB_PATH", "kolonisci.db")
 
 app = FastAPI(title="Kolonia Księżycowa API")
 
+
+class Role(str, Enum):
+    elektryk = "elektryk"
+    mechanik = "mechanik"
+    rolnik = "rolnik"
+    pracownik_fizyczny = "pracownik fizyczny"
+
+
+ROLE_LABELS = {
+    Role.elektryk: "elektrycy",
+    Role.mechanik: "mechanicy",
+    Role.rolnik: "rolnicy",
+    Role.pracownik_fizyczny: "pracownicy fizyczni",
+}
+
 SEED = [
-    ("Anna Nowak", "inżynier", ["spawanie", "elektryka", "druk 3D"]),
-    ("Piotr Zieliński", "lekarz", ["medycyna", "chirurgia", "psychologia"]),
-    ("Marta Wójcik", "botanik", ["hydroponika", "biologia", "gotowanie"]),
-    ("Tomasz Lewandowski", "pilot", ["pilotaż", "nawigacja", "elektryka"]),
-    ("Kasia Kamińska", "geolog", ["geologia", "górnictwo", "chemia"]),
+    ("Anna Nowak", Role.elektryk, ["instalacje elektryczne", "panele słoneczne", "lutowanie"]),
+    ("Tomasz Lewandowski", Role.elektryk, ["sieci zasilania", "akumulatory", "automatyka"]),
+    ("Piotr Zieliński", Role.mechanik, ["naprawa łazików", "spawanie", "hydraulika"]),
+    ("Ewa Mazur", Role.mechanik, ["druk 3D", "silniki", "systemy podtrzymania życia"]),
+    ("Marta Wójcik", Role.rolnik, ["hydroponika", "uprawa roślin", "kompostowanie"]),
+    ("Jan Krawczyk", Role.rolnik, ["szklarnie", "nawadnianie", "hodowla grzybów"]),
+    ("Kasia Kamińska", Role.pracownik_fizyczny, ["budowa habitatów", "transport", "górnictwo"]),
+    ("Marek Dąbrowski", Role.pracownik_fizyczny, ["kopanie regolitu", "obsługa maszyn", "magazynowanie"]),
 ]
 
 
 class ColonistIn(BaseModel):
     name: str = Field(..., min_length=2, max_length=80)
-    role: str = Field(..., min_length=2, max_length=40)
+    role: Role
     skills: list[str] = Field(..., min_length=1, max_length=10)
 
 
@@ -52,18 +71,27 @@ def init_db():
         if conn.execute("SELECT COUNT(*) FROM colonists").fetchone()[0] == 0:
             conn.executemany(
                 "INSERT INTO colonists (name, role, skills) VALUES (?, ?, ?)",
-                [(n, r, json.dumps(s, ensure_ascii=False)) for n, r, s in SEED])
+                [(n, r.value, json.dumps(s, ensure_ascii=False)) for n, r, s in SEED])
+
+
+@app.get("/roles")
+def list_roles():
+    """Klasy kolonistów i liczba osób w każdej z nich."""
+    with db() as conn:
+        counts = Counter(r["role"] for r in conn.execute("SELECT role FROM colonists"))
+    return {"roles": [{"role": r.value, "label": ROLE_LABELS[r], "count": counts.get(r.value, 0)}
+                      for r in Role]}
 
 
 @app.get("/colonists")
-def list_colonists(skill: str | None = None, role: str | None = None):
-    """Lista zapisanych. Filtry: ?skill=elektryka lub ?role=lekarz"""
+def list_colonists(role: Role | None = None, skill: str | None = None):
+    """Lista zapisanych. Filtry: ?role=rolnik lub ?skill=spawanie"""
     with db() as conn:
         rows = [to_dict(r) for r in conn.execute("SELECT * FROM colonists")]
+    if role:
+        rows = [c for c in rows if c["role"] == role.value]
     if skill:
         rows = [c for c in rows if skill.lower() in (s.lower() for s in c["skills"])]
-    if role:
-        rows = [c for c in rows if c["role"].lower() == role.lower()]
     return {"count": len(rows), "colonists": rows}
 
 
@@ -82,7 +110,7 @@ def add_colonist(c: ColonistIn, x_api_key: str = Header(None)):
     skills = [s.strip().lower() for s in c.skills if s.strip()]
     with db() as conn:
         cur = conn.execute("INSERT INTO colonists (name, role, skills) VALUES (?, ?, ?)",
-                           (c.name.strip(), c.role.strip().lower(),
+                           (c.name.strip(), c.role.value,
                             json.dumps(skills, ensure_ascii=False)))
         new_id = cur.lastrowid
     return get_colonist(new_id)
