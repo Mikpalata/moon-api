@@ -21,6 +21,13 @@ class Role(str, Enum):
     pracownik_fizyczny = "pracownik fizyczny"
 
 
+class Gender(str, Enum):
+    kobieta = "kobieta"
+    mezczyzna = "mężczyzna"
+    inna = "inna"
+    nie_podano = "nie podano"
+
+
 ROLE_LABELS = {
     Role.elektryk: "elektrycy",
     Role.mechanik: "mechanicy",
@@ -29,19 +36,20 @@ ROLE_LABELS = {
 }
 
 SEED = [
-    ("Anna Nowak", Role.elektryk, ["instalacje elektryczne", "panele słoneczne", "lutowanie"]),
-    ("Tomasz Lewandowski", Role.elektryk, ["sieci zasilania", "akumulatory", "automatyka"]),
-    ("Piotr Zieliński", Role.mechanik, ["naprawa łazików", "spawanie", "hydraulika"]),
-    ("Ewa Mazur", Role.mechanik, ["druk 3D", "silniki", "systemy podtrzymania życia"]),
-    ("Marta Wójcik", Role.rolnik, ["hydroponika", "uprawa roślin", "kompostowanie"]),
-    ("Jan Krawczyk", Role.rolnik, ["szklarnie", "nawadnianie", "hodowla grzybów"]),
-    ("Kasia Kamińska", Role.pracownik_fizyczny, ["budowa habitatów", "transport", "górnictwo"]),
-    ("Marek Dąbrowski", Role.pracownik_fizyczny, ["kopanie regolitu", "obsługa maszyn", "magazynowanie"]),
+    ("Anna Nowak", Gender.kobieta, Role.elektryk, ["instalacje elektryczne", "panele słoneczne", "lutowanie"]),
+    ("Tomasz Lewandowski", Gender.mezczyzna, Role.elektryk, ["sieci zasilania", "akumulatory", "automatyka"]),
+    ("Piotr Zieliński", Gender.mezczyzna, Role.mechanik, ["naprawa łazików", "spawanie", "hydraulika"]),
+    ("Ewa Mazur", Gender.kobieta, Role.mechanik, ["druk 3D", "silniki", "systemy podtrzymania życia"]),
+    ("Marta Wójcik", Gender.kobieta, Role.rolnik, ["hydroponika", "uprawa roślin", "kompostowanie"]),
+    ("Jan Krawczyk", Gender.mezczyzna, Role.rolnik, ["szklarnie", "nawadnianie", "hodowla grzybów"]),
+    ("Kasia Kamińska", Gender.kobieta, Role.pracownik_fizyczny, ["budowa habitatów", "transport", "górnictwo"]),
+    ("Marek Dąbrowski", Gender.mezczyzna, Role.pracownik_fizyczny, ["kopanie regolitu", "obsługa maszyn", "magazynowanie"]),
 ]
 
 
 class ColonistIn(BaseModel):
     name: str = Field(..., min_length=2, max_length=80)
+    gender: Gender = Gender.nie_podano
     role: Role
     skills: list[str] = Field(..., min_length=1, max_length=10)
 
@@ -53,7 +61,7 @@ def db():
 
 
 def to_dict(row):
-    return {"id": row["id"], "name": row["name"], "role": row["role"],
+    return {"id": row["id"], "name": row["name"], "gender": row["gender"], "role": row["role"],
             "skills": json.loads(row["skills"])}
 
 
@@ -67,29 +75,48 @@ def init_db():
     with db() as conn:
         conn.execute("""CREATE TABLE IF NOT EXISTS colonists (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL, role TEXT NOT NULL, skills TEXT NOT NULL)""")
+            name TEXT NOT NULL, role TEXT NOT NULL, skills TEXT NOT NULL,
+            gender TEXT NOT NULL DEFAULT 'nie podano')""")
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(colonists)")]
+        if "gender" not in cols:  # starsza baza bez kolumny płci
+            conn.execute("ALTER TABLE colonists ADD COLUMN gender TEXT NOT NULL DEFAULT 'nie podano'")
         if conn.execute("SELECT COUNT(*) FROM colonists").fetchone()[0] == 0:
             conn.executemany(
-                "INSERT INTO colonists (name, role, skills) VALUES (?, ?, ?)",
-                [(n, r.value, json.dumps(s, ensure_ascii=False)) for n, r, s in SEED])
+                "INSERT INTO colonists (name, gender, role, skills) VALUES (?, ?, ?, ?)",
+                [(n, g.value, r.value, json.dumps(s, ensure_ascii=False)) for n, g, r, s in SEED])
 
 
 @app.get("/roles")
 def list_roles():
-    """Klasy kolonistów i liczba osób w każdej z nich."""
+    """Klasy kolonistów, liczba osób w każdej z nich i podział według płci."""
     with db() as conn:
-        counts = Counter(r["role"] for r in conn.execute("SELECT role FROM colonists"))
-    return {"roles": [{"role": r.value, "label": ROLE_LABELS[r], "count": counts.get(r.value, 0)}
-                      for r in Role]}
+        rows = list(conn.execute("SELECT role, gender FROM colonists"))
+    result = []
+    for r in Role:
+        genders = Counter(x["gender"] for x in rows if x["role"] == r.value)
+        result.append({"role": r.value, "label": ROLE_LABELS[r],
+                       "count": sum(genders.values()), "by_gender": dict(genders)})
+    return {"roles": result}
+
+
+@app.get("/genders")
+def genders_summary():
+    """Ile osób każdej płci jest w kolonii."""
+    with db() as conn:
+        counts = Counter(r["gender"] for r in conn.execute("SELECT gender FROM colonists"))
+    return {"genders": {g.value: counts.get(g.value, 0) for g in Gender}}
 
 
 @app.get("/colonists")
-def list_colonists(role: Role | None = None, skill: str | None = None):
-    """Lista zapisanych. Filtry: ?role=rolnik lub ?skill=spawanie"""
+def list_colonists(role: Role | None = None, gender: Gender | None = None,
+                   skill: str | None = None):
+    """Lista zapisanych. Filtry: ?role=rolnik, ?gender=kobieta, ?skill=spawanie"""
     with db() as conn:
         rows = [to_dict(r) for r in conn.execute("SELECT * FROM colonists")]
     if role:
         rows = [c for c in rows if c["role"] == role.value]
+    if gender:
+        rows = [c for c in rows if c["gender"] == gender.value]
     if skill:
         rows = [c for c in rows if skill.lower() in (s.lower() for s in c["skills"])]
     return {"count": len(rows), "colonists": rows}
@@ -109,8 +136,8 @@ def add_colonist(c: ColonistIn, x_api_key: str = Header(None)):
     check_key(x_api_key)
     skills = [s.strip().lower() for s in c.skills if s.strip()]
     with db() as conn:
-        cur = conn.execute("INSERT INTO colonists (name, role, skills) VALUES (?, ?, ?)",
-                           (c.name.strip(), c.role.value,
+        cur = conn.execute("INSERT INTO colonists (name, gender, role, skills) VALUES (?, ?, ?, ?)",
+                           (c.name.strip(), c.gender.value, c.role.value,
                             json.dumps(skills, ensure_ascii=False)))
         new_id = cur.lastrowid
     return get_colonist(new_id)
